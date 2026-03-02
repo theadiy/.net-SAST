@@ -1,0 +1,198 @@
+1) Tools 
+
+Core SAST
+
+-Semgrep (fast, easy to run offline with local rules)
+
+-CodeQL (excellent for dataflow: injection, authz mistakes)
+
+-DevSkim (Microsoft secure coding linting)
+
+Dependency / secrets
+
+-OWASP Dependency-Check (library risk reporting)
+
+-Gitleaks (secrets in repo and history)
+
+Optional but useful
+
+-SonarQube/SonarLint (quality + security hotspots)
+
+-Roslyn analyzers (security analyzers in IDE/build)
+
+
+
+2) Repo discovery and scoping (PowerShell commands)
+
+cd "C:\path\to\source"
+
+# Solutions and projects
+Get-ChildItem -Recurse -Filter *.sln
+Get-ChildItem -Recurse -Filter *.csproj
+
+# MVC hotspots
+Get-ChildItem -Recurse -Filter *Controller.cs
+Get-ChildItem -Recurse -Include *.cshtml,web.config,*.config | Select-Object FullName
+
+If the codebase is big, create a shortlist:
+
+-Controllers
+
+-Services/Repositories (data access)
+
+-Helpers/Utilities (crypto, auth, HTTP calls)
+
+-Views (.cshtml)
+
+
+3) Run SAST scans
+	A) Semgrep (C# rules)
+	semgrep --config "p/csharp" --metrics=off --timeout=0 --json -o semgrep.json .
+
+	If you have a local rules folder:
+
+	semgrep --config ".\semgrep-rules" --metrics=off --timeout=0 --json -o semgrep.json .
+	
+	B) DevSkim
+	devskim analyze . -f json -o devskim.json
+
+	C) CodeQL (C#)
+	codeql database create codeql-db --language=csharp --source-root .
+	codeql database analyze codeql-db codeql/csharp-queries --format=sarifv2 --output=codeql.sarif
+
+	D) Secrets (Gitleaks)
+	gitleaks detect --source . --report-format json --report-path gitleaks.json
+
+	E) Dependency check
+	dependency-check --project "AppName" --scan . --format "HTML,JSON" --out .\depcheck-report
+
+
+
+4) “Must-run” grep searches (high-signal for .NET Framework MVC)
+	A) SQL Injection and unsafe SQL usage
+	Select-String -Path .\**\*.cs -Pattern "SqlCommand|ExecuteReader|ExecuteNonQuery|ExecuteScalar|SqlDataAdapter" -List
+	Select-String -Path .\**\*.cs -Pattern "SELECT |INSERT |UPDATE |DELETE |WHERE " 
+
+Manual verify:
+
+Queries are parameterized (SqlParameter, @param)
+
+No concatenation of request params into SQL strings
+
+Stored procedures still validate input and do not build dynamic SQL unsafely
+
+
+	B) Authentication and session management
+	Select-String -Path .\**\*.cs -Pattern "FormsAuthentication|SetAuthCookie|Authorize\(|AllowAnonymous|Session\[" -List
+	Select-String -Path .\**\web.config -Pattern "authentication|authorization|forms|machineKey|httpCookies|sessionState" 
+
+Manual verify:
+
+FormsAuthentication properly configured
+
+Session cookie flags are secure
+
+Login has brute-force controls (even if app-level logic)
+
+	C) Access control (Broken Access Control / IDOR)
+	Select-String -Path .\**\*Controller.cs -Pattern "\[Authorize|\[AllowAnonymous|User\.IsInRole|Claims" 
+	Select-String -Path .\**\*Controller.cs -Pattern "int id|Guid id|string id" 
+
+Manual verify:
+
+Every sensitive action checks role + object ownership (tenant/customer/company constraints)
+
+No “only UI hides button” style authorization
+
+
+	D) CSRF protections (very common gap in MVC)
+	Select-String -Path .\**\*Controller.cs -Pattern "ValidateAntiForgeryToken|AntiForgery" 
+	Select-String -Path .\**\*.cshtml -Pattern "AntiForgeryToken" 
+
+Manual verify:
+
+All state-changing POST actions have [ValidateAntiForgeryToken]
+
+Views have @Html.AntiForgeryToken()
+
+
+	E) XSS in Views
+	Select-String -Path .\**\*.cshtml -Pattern "Html\.Raw|@Html\.Raw|MvcHtmlString|IHtmlString" 
+
+Manual verify:
+
+Default Razor encoding is used
+
+Html.Raw() only with trusted, sanitized HTML
+
+	F) File upload and path traversal
+	Select-String -Path .\**\*.cs -Pattern "HttpPostedFileBase|Request\.Files|SaveAs\(" 
+	Select-String -Path .\**\*.cs -Pattern "Server\.MapPath|Path\.Combine|File\.WriteAllBytes|FileStream" 
+
+Manual verify:
+
+Extension + content validation
+
+Stored outside web root
+
+Randomized names
+
+Size limits
+
+
+	G) SSRF / outbound calls
+	Select-String -Path .\**\*.cs -Pattern "HttpClient|WebClient|HttpWebRequest|WebRequest\.Create|DownloadString" 
+
+Manual verify:
+
+Allowlist destinations where possible
+
+Block internal IP ranges if user-controlled URLs exist
+
+
+	H) Insecure deserialization
+	Select-String -Path .\**\*.cs -Pattern "BinaryFormatter|SoapFormatter|NetDataContractSerializer|LosFormatter" -List
+
+Manual verify:
+
+Never deserialize attacker-controlled data using these formatters
+
+
+
+	I) Hardcoded secrets / weak crypto
+	Select-String -Path .\**\*.cs,.\**\*.config -Pattern "password|pwd|secret|apikey|token|connectionString" 
+	Select-String -Path .\**\*.cs -Pattern "MD5|SHA1|DESCryptoServiceProvider|RC2|RijndaelManaged" 
+
+Manual verify:
+
+No weak hashes for passwords (MD5/SHA1)
+
+Proper key storage (not in source)
+
+TLS settings not downgraded
+
+
+
+	5) .NET Framework MVC configuration review (web.config)
+
+	This is one of the most important parts for .NET Framework.
+
+	Run:
+
+	Select-String -Path .\**\web.config -Pattern "debug=|customErrors|compilation|httpCookies|machineKey|requestValidation|httpRuntime|sessionState|trace|healthMonitoring|httpErrors" 
+
+Manually verify:
+
+compilation debug="false" for non-dev
+
+<customErrors mode="On" /> (no verbose exceptions)
+
+<httpCookies httpOnlyCookies="true" requireSSL="true" /> (if HTTPS)
+
+SameSite strategy (often needs code or header config)
+
+machineKey explicitly set for prod (not auto)
+
+Request limits configured (maxRequestLength, requestValidationMode)
+
+No verbose tracing enabled
